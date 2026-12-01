@@ -98,14 +98,22 @@ def load_portfolio(user_id: int | str) -> dict:
     if account_seq is None:
         raise TossAPIError(f"계좌 식별값(accountSeq)을 확인할 수 없습니다: {acc}")
 
-    holdings = client.get_holdings(account_seq)
-    total_eval = sum(h["eval_amount"] for h in holdings)
-    total_profit = sum(h["profit"] for h in holdings)
+    overview = client.get_holdings(account_seq)
+    holdings = overview["holdings"]
     return {
         "account": account_no,
         "holdings": holdings,
-        "total_eval": total_eval,
-        "total_profit": total_profit,
+        # 토스 요약은 통화별로 분리됨. 예전처럼 KRW+USD를 섞어 더하면 달러가 거의 안 보임.
+        "total_eval_krw": overview["total_eval_krw"],
+        "total_eval_usd": overview["total_eval_usd"],
+        "total_profit_krw": overview["total_profit_krw"],
+        "total_profit_usd": overview["total_profit_usd"],
+        "profit_rate": overview["profit_rate"],
+        # 임베드 색/방향용: 원화 손익 우선, 없으면 달러
+        "total_eval": overview["total_eval_krw"] or overview["total_eval_usd"],
+        "total_profit": overview["total_profit_krw"]
+        if overview["total_profit_krw"] or not overview["total_profit_usd"]
+        else overview["total_profit_usd"],
     }
 
 # 종목명/별칭 → 코드 매핑: data/kr_aliases.json (수동) + data/kr_stocks.json (자동)
@@ -436,6 +444,11 @@ async def portfolio(ctx: commands.Context):
         data["total_eval"],
         data["total_profit"],
         format_price,
+        total_eval_krw=data.get("total_eval_krw", 0.0),
+        total_eval_usd=data.get("total_eval_usd", 0.0),
+        total_profit_krw=data.get("total_profit_krw", 0.0),
+        total_profit_usd=data.get("total_profit_usd", 0.0),
+        profit_rate=data.get("profit_rate"),
     )
     await ctx.send(embed=embed)
 

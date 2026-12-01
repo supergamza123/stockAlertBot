@@ -203,6 +203,24 @@ def build_chart_embed(data: dict, format_price) -> discord.Embed:
     return embed
 
 
+def _money_parts(format_price, krw: float, usd: float, signed: bool = False) -> str:
+    """KRW/USD 합계를 통화별로 표기. 값이 0인 통화는 생략."""
+    parts = []
+    if krw:
+        text = format_price(abs(krw) if signed else krw, "KRW")
+        if signed:
+            text = f"{'+' if krw >= 0 else '-'}{text}"
+        parts.append(text)
+    if usd:
+        text = format_price(abs(usd) if signed else usd, "USD")
+        if signed:
+            text = f"{'+' if usd >= 0 else '-'}{text}"
+        parts.append(text)
+    if not parts:
+        return format_price(0, "KRW")
+    return " / ".join(parts)
+
+
 def build_portfolio_embed(
     user_name: str,
     account: str,
@@ -210,12 +228,25 @@ def build_portfolio_embed(
     total_eval: float,
     total_profit: float,
     format_price,
+    *,
+    total_eval_krw: float = 0.0,
+    total_eval_usd: float = 0.0,
+    total_profit_krw: float = 0.0,
+    total_profit_usd: float = 0.0,
+    profit_rate: float | None = None,
 ) -> discord.Embed:
     """!내주식 응답 임베드."""
     templates = _load_templates()
-    up = total_profit >= 0
-    flat = total_profit == 0
-    sign = "+" if up else ""
+    # 색/방향: 원화 손익 우선, 없으면 달러, 최후엔 레거시 total_profit
+    direction_profit = (
+        total_profit_krw
+        if total_profit_krw or not total_profit_usd
+        else total_profit_usd
+    )
+    if not direction_profit and total_profit:
+        direction_profit = total_profit
+    up = direction_profit >= 0
+    flat = direction_profit == 0
 
     pf = templates.get("portfolio", {})
     t = pf.get("flat" if flat else ("up" if up else "down"), {})
@@ -243,12 +274,26 @@ def build_portfolio_embed(
         )
         embed.add_field(name=h["name"] or h["symbol"], value=value_lines, inline=True)
 
+    eval_text = _money_parts(
+        format_price,
+        total_eval_krw or (total_eval if not total_eval_usd else 0.0),
+        total_eval_usd,
+    )
+    profit_text = _money_parts(
+        format_price,
+        total_profit_krw if (total_profit_krw or total_profit_usd) else total_profit,
+        total_profit_usd,
+        signed=True,
+    )
+    if profit_rate is not None and (total_eval_krw or total_eval_usd or total_eval):
+        profit_text = f"{profit_text} ({'+' if profit_rate >= 0 else ''}{profit_rate:.2f}%)"
+
     profit_note = _line(t, "profit_note", account=account, user=user_name)
     embed.add_field(
         name="─ 합계 ─",
         value=(
-            f"{t.get('total_label', '총 평가금액')}: **{format_price(total_eval, 'KRW')}**\n"
-            f"{t.get('profit_label', '총 손익')}: {sign}{format_price(total_profit, 'KRW')}"
+            f"{t.get('total_label', '총 평가금액')}: **{eval_text}**\n"
+            f"{t.get('profit_label', '총 손익')}: {profit_text}"
             + (f"\n*{profit_note}*" if profit_note else "")
         ),
         inline=False,

@@ -112,15 +112,36 @@ class TossClient:
             )
         return accounts[0]
 
-    def get_holdings(self, account_seq: str | int) -> list[dict]:
-        """특정 계좌의 보유 종목 조회 (정규화된 리스트 반환)."""
+    def get_holdings(self, account_seq: str | int) -> dict:
+        """특정 계좌의 보유 종목 + 통화별 합계 조회.
+
+        반환:
+          holdings: 정규화된 종목 리스트
+          total_eval_krw / total_eval_usd
+          total_profit_krw / total_profit_usd
+          profit_rate: 전체 손익률(%) — 원화 환산 기준
+        """
         data = self._get("/api/v1/holdings", account_seq=account_seq)
         result = data.get("result")
         if isinstance(result, dict):
             raw_list = result.get("items") or []
+            market_value = ((result.get("marketValue") or {}).get("amount") or {})
+            profit_loss = result.get("profitLoss") or {}
+            profit_amount = profit_loss.get("amount") or {}
+            profit_rate = _to_float(profit_loss.get("rate")) * 100.0
         else:
             raw_list = _as_list(data, ("holdings", "stocks", "items", "data", "result"))
-        return [_normalize_holding(item) for item in raw_list]
+            market_value, profit_amount, profit_rate = {}, {}, 0.0
+
+        holdings = [_normalize_holding(item) for item in raw_list]
+        return {
+            "holdings": holdings,
+            "total_eval_krw": _to_float(market_value.get("krw") if isinstance(market_value, dict) else None),
+            "total_eval_usd": _to_float(market_value.get("usd") if isinstance(market_value, dict) else None),
+            "total_profit_krw": _to_float(profit_amount.get("krw") if isinstance(profit_amount, dict) else None),
+            "total_profit_usd": _to_float(profit_amount.get("usd") if isinstance(profit_amount, dict) else None),
+            "profit_rate": profit_rate,
+        }
 
 
 # ── 유틸: 다양한 응답 구조/필드명에 대응 ─────────────────────
