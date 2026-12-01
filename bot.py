@@ -91,21 +91,18 @@ def load_portfolio(user_id: int | str) -> dict:
         client = TossClient(creds["client_id"], creds["client_secret"])
         _toss_clients[str(user_id)] = client
 
-    account = creds.get("account")
-    if not account:
-        accounts = client.get_accounts()
-        if not accounts:
-            raise TossAPIError("연결된 계좌를 찾을 수 없습니다.")
-        first = accounts[0]
-        account = first.get("accountNumber") or first.get("account") or first.get("id") or first.get("number")
-        if not account:
-            raise TossAPIError(f"계좌번호를 확인할 수 없습니다: {first}")
+    # X-Tossinvest-Account 에는 계좌번호가 아니라 accountSeq 를 써야 한다.
+    acc = client.resolve_account(creds.get("account") or None)
+    account_seq = acc.get("accountSeq")
+    account_no = acc.get("accountNo") or str(account_seq)
+    if account_seq is None:
+        raise TossAPIError(f"계좌 식별값(accountSeq)을 확인할 수 없습니다: {acc}")
 
-    holdings = client.get_holdings(str(account))
+    holdings = client.get_holdings(account_seq)
     total_eval = sum(h["eval_amount"] for h in holdings)
     total_profit = sum(h["profit"] for h in holdings)
     return {
-        "account": account,
+        "account": account_no,
         "holdings": holdings,
         "total_eval": total_eval,
         "total_profit": total_profit,

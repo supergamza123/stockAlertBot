@@ -5,13 +5,10 @@
 인증: OAuth 2.0 Client Credentials Grant
 Base URL: https://openapi.tossinvest.com
 문서: https://developers.tossinvest.com/docs
+스펙: https://openapi.tossinvest.com/openapi-docs/latest/openapi.json
 
 ⚠️ client_id / client_secret 은 실제 증권계좌에 접근하는 비밀키입니다.
    코드에 하드코딩하지 말고 .env 로만 관리하세요.
-
-참고: 토스 Open API는 순차 오픈/개선 중이라 응답 필드명이 바뀔 수 있습니다.
-      보유종목 파싱은 여러 후보 키를 시도하도록 방어적으로 작성되어 있으며,
-      실제 응답과 다르면 _normalize_holding() 의 키 목록만 조정하면 됩니다.
 """
 
 import time
@@ -66,17 +63,18 @@ class TossClient:
         self._token_expiry = time.time() + int(data.get("expires_in", 1800))
         return token
 
-    def _headers(self, account: str | None = None) -> dict:
+    def _headers(self, account_seq: str | int | None = None) -> dict:
         headers = {"Authorization": f"Bearer {self._get_token()}"}
-        if account:
-            headers["X-Tossinvest-Account"] = account
+        if account_seq is not None and str(account_seq) != "":
+            # X-Tossinvest-Account 에는 계좌번호(accountNo)가 아니라 accountSeq 를 넣는다.
+            headers["X-Tossinvest-Account"] = str(account_seq)
         return headers
 
-    def _get(self, path: str, account: str | None = None) -> dict:
+    def _get(self, path: str, account_seq: str | int | None = None) -> dict:
         try:
             resp = requests.get(
                 f"{TOSS_BASE}{path}",
-                headers=self._headers(account),
+                headers=self._headers(account_seq),
                 timeout=self.timeout,
             )
         except requests.RequestException as e:
@@ -85,19 +83,43 @@ class TossClient:
         if resp.status_code == 401:
             raise TossAPIError("인증 실패(401). client_id/secret 또는 권한을 확인하세요.")
         if resp.status_code != 200:
-            raise TossAPIError(f"API 오류({path}, HTTP {resp.status_code}): {resp.text[:200]}")
+            raise TossAPIError(f"API 오류({path}, HTTP {resp.status_code}): {resp.text[:300]}")
         return resp.json()
 
     # ── 조회 ──────────────────────────────────────────────
     def get_accounts(self) -> list[dict]:
-        """보유 계좌 목록 조회."""
-        data = self._get("/v1/accounts")
+        """보유 계좌 목록 조회. 각 항목: accountNo, accountSeq, accountType."""
+        data = self._get("/api/v1/accounts")
+        result = data.get("result")
+        if isinstance(result, list):
+            return result
         return _as_list(data, ("accounts", "data", "result"))
 
-    def get_holdings(self, account: str) -> list[dict]:
+    def resolve_account(self, account_hint: str | None = None) -> dict:
+        """계좌 힌트(accountSeq 또는 accountNo)로 계좌를 고른다. 없으면 첫 계좌."""
+        accounts = self.get_accounts()
+        if not accounts:
+            raise TossAPIError("연결된 계좌를 찾을 수 없습니다.")
+
+        if account_hint:
+            wanted = str(account_hint).strip()
+            for acc in accounts:
+                if str(acc.get("accountSeq")) == wanted or str(acc.get("accountNo")) == wanted:
+                    return acc
+            raise TossAPIError(
+                f"등록된 계좌 `{wanted}` 를 찾을 수 없습니다. "
+                "계좌번호 또는 accountSeq 를 확인하세요."
+            )
+        return accounts[0]
+
+    def get_holdings(self, account_seq: str | int) -> list[dict]:
         """특정 계좌의 보유 종목 조회 (정규화된 리스트 반환)."""
-        data = self._get("/v1/accounts/holdings", account=account)
-        raw_list = _as_list(data, ("holdings", "stocks", "data", "result"))
+        data = self._get("/api/v1/holdings", account_seq=account_seq)
+        result = data.get("result")
+        if isinstance(result, dict):
+            raw_list = result.get("items") or []
+        else:
+            raw_list = _as_list(data, ("holdings", "stocks", "items", "data", "result"))
         return [_normalize_holding(item) for item in raw_list]
 
 
@@ -126,6 +148,8 @@ def _pick(item: dict, keys: tuple[str, ...], default=None):
 
 def _to_float(value, default: float = 0.0) -> float:
     try:
+        if value is None:
+            return default
         return float(value)
     except (TypeError, ValueError):
         return default
@@ -134,20 +158,37 @@ def _to_float(value, default: float = 0.0) -> float:
 def _normalize_holding(item: dict) -> dict:
     """토스 응답의 보유종목 1건을 공통 형식으로 변환.
 
-    응답 필드명이 확정되지 않아 여러 후보 키를 시도합니다.
-    실제 스펙 확인 후 이 부분만 맞춰주면 됩니다.
+    공식 스펙(HoldingsItem): quantity/lastPrice/averagePurchasePrice 는 문자열,
+    profitLoss.rate 는 소수비율(0.1077 = 10.77%).
     """
     name = _pick(item, ("name", "stockName", "productName", "koreanName"), "")
     symbol = _pick(item, ("symbol", "code", "stockCode", "shortCode", "isin"), "")
     quantity = _to_float(_pick(item, ("quantity", "qty", "holdingQuantity", "balanceQty")))
-    avg_price = _to_float(_pick(item, ("averagePrice", "avgPrice", "purchasePrice", "buyPrice")))
-    cur_price = _to_float(_pick(item, ("currentPrice", "price", "lastPrice", "closePrice")))
-    eval_amount = _to_float(
-        _pick(item, ("evaluationAmount", "evalAmount", "valuationAmount", "currentAmount", "amount"))
+    avg_price = _to_float(
+        _pick(item, ("averagePurchasePrice", "averagePrice", "avgPrice", "purchasePrice", "buyPrice"))
     )
-    profit = _to_float(_pick(item, ("profitLoss", "profit", "evalProfit", "gainLoss")))
-    profit_rate = _to_float(_pick(item, ("profitLossRate", "profitRate", "returnRate", "rate")))
+    cur_price = _to_float(
+        _pick(item, ("lastPrice", "currentPrice", "price", "closePrice"))
+    )
     currency = _pick(item, ("currency", "currencyCode"), "KRW")
+
+    market_value = item.get("marketValue")
+    if isinstance(market_value, dict):
+        eval_amount = _to_float(_pick(market_value, ("amount", "amountAfterCost", "evaluationAmount")))
+    else:
+        eval_amount = _to_float(
+            _pick(item, ("evaluationAmount", "evalAmount", "valuationAmount", "currentAmount", "amount"))
+        )
+
+    profit_loss = item.get("profitLoss")
+    if isinstance(profit_loss, dict):
+        profit = _to_float(_pick(profit_loss, ("amount", "amountAfterCost", "profitLoss", "profit")))
+        # 공식 스펙: rate 는 소수비율 → 퍼센트로 변환
+        rate_raw = _to_float(_pick(profit_loss, ("rate", "rateAfterCost", "profitLossRate", "profitRate")))
+        profit_rate = rate_raw * 100.0
+    else:
+        profit = _to_float(_pick(item, ("profitLoss", "profit", "evalProfit", "gainLoss")))
+        profit_rate = _to_float(_pick(item, ("profitLossRate", "profitRate", "returnRate", "rate")))
 
     # 평가금액이 없으면 수량 * 현재가로 보완
     if not eval_amount and quantity and cur_price:
@@ -155,6 +196,8 @@ def _normalize_holding(item: dict) -> dict:
     # 손익률이 없고 매입가/현재가가 있으면 계산
     if not profit_rate and avg_price and cur_price:
         profit_rate = (cur_price - avg_price) / avg_price * 100
+    if not profit and avg_price and quantity:
+        profit = (cur_price - avg_price) * quantity
 
     return {
         "name": name or symbol,
